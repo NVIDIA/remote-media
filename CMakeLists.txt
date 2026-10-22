@@ -69,6 +69,8 @@ enable_testing()
 add_executable(virtual-media-nbd-faults-test test/nbd_faults_test.cpp)
 target_include_directories(virtual-media-nbd-faults-test PRIVATE
                            ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_compile_definitions(virtual-media-nbd-faults-test PRIVATE
+  VIRTUAL_MEDIA_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 add_test(NAME nbd-faults COMMAND virtual-media-nbd-faults-test)
 
 # Default linkage

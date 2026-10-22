@@ -1,11 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #include "nbd_faults.hpp"
+#include "nbd_timeout.hpp"
 
 #include <cerrno>
 #include <cstring>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <optional>
+#include <sstream>
 #include <string>
 
 namespace
@@ -121,6 +126,89 @@ struct ScriptedKernelLog
     }
 };
 
+// A stalled HTTPS range read is not an NBD disconnect until it exceeds
+// the value passed as nbd-client -t. The old code parsed Timeout and then
+// always passed 30.
+void testSlowReadStaysInsideNbdTimeout()
+{
+    expect(effectiveNbdClientTimeoutSec(std::nullopt) == 300,
+           "missing Timeout uses 300");
+    expect(effectiveNbdClientTimeoutSec(0) == 300, "zero Timeout uses 300");
+    expect(effectiveNbdClientTimeoutSec(-1) == 300,
+           "negative Timeout uses 300");
+    expect(effectiveNbdClientTimeoutSec(30) == 30, "explicit 30 is honored");
+    expect(effectiveNbdClientTimeoutSec(300) == 300, "explicit 300 is honored");
+
+    constexpr int artifactoryStallSec = 90;
+    const int timeout = effectiveNbdClientTimeoutSec(std::nullopt);
+    expect(artifactoryStallSec < timeout,
+           "a 90s read finishes inside the default timeout");
+    expect(artifactoryStallSec > 30,
+           "the same read exceeds the old hardcoded 30s timeout");
+}
+
+std::filesystem::path sourceTree()
+{
+#ifdef VIRTUAL_MEDIA_SOURCE_DIR
+    return VIRTUAL_MEDIA_SOURCE_DIR;
+#else
+    return std::filesystem::path(__FILE__).parent_path().parent_path();
+#endif
+}
+
+std::string readText(const std::filesystem::path& path)
+{
+    std::ifstream in(path);
+    std::ostringstream text;
+    text << in.rdbuf();
+    return text.str();
+}
+
+void testShippedTimeoutIsPassedToNbdClient()
+{
+    const std::string json = readText(sourceTree() / "virtual-media.json");
+    expect(!json.empty(), "virtual-media.json is readable");
+    int timeouts = 0;
+    const std::string marker = "\"Timeout\": ";
+    for (std::size_t pos = 0; (pos = json.find(marker, pos)) != std::string::npos;
+         pos += marker.size())
+    {
+        const std::string value = json.substr(pos + marker.size());
+        const bool threeHundred =
+            value.starts_with("300") &&
+            (value.size() == 3 ||
+             (value[3] < '0' || value[3] > '9'));
+        expect(threeHundred, "each Timeout value is 300");
+        ++timeouts;
+    }
+    expect(timeouts == 3, "Slot_0, USB1, and USB2 set Timeout");
+
+    const std::string config =
+        readText(sourceTree() / "src" / "configuration.hpp");
+    const auto toArgs = config.find("toArgs");
+    const auto ret = config.find("return args;", toArgs);
+    expect(toArgs != std::string::npos && ret != std::string::npos,
+           "toArgs is present");
+    const std::string body = config.substr(toArgs, ret - toArgs);
+    expect(body.find("effectiveTimeoutSec") != std::string::npos,
+           "toArgs passes effectiveTimeoutSec to nbd-client");
+    expect(body.find("\"30\"") == std::string::npos,
+           "toArgs does not hardcode -t 30");
+    expect(body.find("\"-t\"") != std::string::npos,
+           "toArgs still passes -t");
+}
+
+void testLiveTransferIsNotASocketFault()
+{
+    KernelNbdFaultReport report;
+    collectKernelNbdFaultLines(
+        report,
+        "block nbd2: detected capacity change from 0 to 1073741824\n",
+        "nbd2");
+    expect(report.lines.empty(),
+           "a live nbd device is not recorded as a socket fault");
+}
+
 void testReadRecentKernelNbdFaults()
 {
     errno = EACCES;
@@ -164,6 +252,9 @@ int main()
     testDeviceBoundary();
     testCollectFiltersAndKeepsTail();
     testChildOutputClassification();
+    testSlowReadStaysInsideNbdTimeout();
+    testShippedTimeoutIsPassedToNbdClient();
+    testLiveTransferIsNotASocketFault();
     testReadRecentKernelNbdFaults();
     if (failures != 0)
     {

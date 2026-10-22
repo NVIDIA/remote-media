@@ -1,6 +1,7 @@
 #pragma once
 
 #include "logger.hpp"
+#include "nbd_timeout.hpp"
 #include "system.hpp"
 
 #include <algorithm>
@@ -37,18 +38,12 @@ class Configuration
         Mode mode;
         std::vector<std::string> allowedLocalMountPoints;
 
-        // nbd-client -t, in seconds. The kernel closes the socket when one
-        // request stays in flight longer than this. JSON "Timeout" overrides
-        // it. 30s drops Artifactory-backed installs on a single stalled read.
-        static constexpr int defaultNbdClientTimeoutSec = 300;
+        static constexpr int defaultNbdClientTimeoutSec =
+            ::defaultNbdClientTimeoutSec;
 
         int effectiveTimeoutSec() const
         {
-            if (timeout.has_value() && *timeout > 0)
-            {
-                return *timeout;
-            }
-            return defaultNbdClientTimeoutSec;
+            return effectiveNbdClientTimeoutSec(timeout);
         }
 
         static std::vector<std::string> toArgs(const MountPoint& mp)
