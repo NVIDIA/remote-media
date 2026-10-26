@@ -173,35 +173,48 @@ struct MountPointStateMachine :
             machine.lastError.clear();
 
             // Persistence hook #2 : on every successful
-            // transition to Active, save state for slots that have opted
+            // transition to Active, save state for mounts that have opted
             // into BMC-reboot persistence.
             //
-            // Eligibility is decided STRUCTURALLY by
-            // the presence of AllowedLocalMountPoints in virtual-media.json
-            // — those slots are "durable platform image slots" (today only
-            // BF4 IMAGE/CONFIG). General slots (Ironic USB1/USB2 etc.)
-            // leave the array empty and therefore stay ephemeral with no
-            // extra per-slot toggle.
+            // Eligibility is persistence::shouldPersist(): the D-Bus
+            // EjectPolicy property is "Persistent" (bmcweb maps the Redfish
+            // VirtualMedia EjectPolicy resource property to it), for file://
+            // and https://. SMB mounts are temporary, even for guests.
+            // AllowedLocalMountPoints only restricts local paths.
             //
             // The write is best-effort: a persistence failure must NOT
             // fail the mount the user just requested. We also rewrite on
             // the startup-replay path — the content is identical to what
             // we just loaded, and rewriting is the simplest way to
             // self-heal a partially written file from a previous boot.
-            const bool slotOptedIn =
-                !machine.config.allowedLocalMountPoints.empty();
-            // file:// only. Remote https:// / smb:// persistence waits for
-            // Redfish EjectPolicy: Persistent; replaying it here would also
-            // lose VerifyCertificate and race a concurrent Mount.
-            const bool persistable =
-                machine.target &&
-                persistence::isPersistableUrl(machine.target->imgUrl);
-            if (slotOptedIn && persistable)
+            if (!machine.target)
             {
-                persistence::writeState(machine.name,
-                                        machine.target->imgUrl,
-                                        machine.target->rw);
+                return;
             }
+            const auto& url = machine.target->imgUrl;
+            const bool hasCredentials = machine.target->credentials != nullptr;
+            if (persistence::shouldPersist(machine.persistent, hasCredentials,
+                                           url))
+            {
+                if (persistence::writeState(machine.name, url,
+                                            machine.target->rw,
+                                            machine.verifyCertificate))
+                {
+                    return;
+                }
+                // The save failed. Keep the descriptor only if it already
+                // describes this mount, as on the replay path.
+                const auto saved = persistence::loadState(machine.name);
+                if (saved && saved->imageUrl == url &&
+                    saved->rw == machine.target->rw &&
+                    saved->verifyCertificate == machine.verifyCertificate)
+                {
+                    return;
+                }
+            }
+            // A descriptor left by an earlier mount must not replay over the
+            // media that replaced it.
+            persistence::clearState(machine.name);
         }
 
         std::weak_ptr<Process> process;
@@ -405,6 +418,8 @@ struct MountPointStateMachine :
                 [&machine = state.machine](const std::string& property) {
                     return machine.lastError;
                 });
+            // Throw on rejected writes: sdbusplus versions with bool setters
+            // interpret a negative errno as success.
             iface->register_property(
                 "VerifyCertificate", bool(false),
                 [&machine = state.machine](const bool& req, bool& property) {
@@ -413,7 +428,8 @@ struct MountPointStateMachine :
                         LogMsg(Logger::Error, machine.name,
                                " VerifyCertificate cannot be changed while"
                                " mount is in progress or media is mounted");
-                        return -EPERM;
+                        throw sdbusplus::exception::SdBusError(
+                            EPERM, "VerifyCertificate requires an idle slot");
                     }
                     property = req;
                     machine.verifyCertificate = req;
@@ -422,6 +438,56 @@ struct MountPointStateMachine :
                 [&machine = state.machine](const bool& property) {
                     return machine.verifyCertificate;
                 });
+            // Redfish VirtualMedia EjectPolicy (v1_6_0) enum names. Only
+            // "Persistent" is implemented; "" maps to a null Redfish value
+            // (ejected on BMC reboot). OnPowerOff, Session, Timed and AfterUse
+            // are rejected rather than silently ignored. Like the Redfish
+            // property it is a slot setting and survives eject. Changes are
+            // stored separately from the firmware's default configuration.
+            iface->register_property(
+                "EjectPolicy", std::string(),
+                [&machine = state.machine](const std::string& req,
+                                           std::string& property) {
+                if (!std::get_if<ReadyState>(&machine.state))
+                {
+                    LogMsg(Logger::Error, machine.name,
+                           " EjectPolicy cannot be changed while"
+                           " mount is in progress or media is mounted");
+                    throw sdbusplus::exception::SdBusError(
+                        EPERM, "EjectPolicy requires an idle slot");
+                }
+                if (req != ejectPolicyPersistent && !req.empty())
+                {
+                    LogMsg(Logger::Error, machine.name, " EjectPolicy '", req,
+                           "' is not supported");
+                    throw sdbusplus::exception::SdBusError(
+                        EINVAL, "Unsupported EjectPolicy");
+                }
+                const bool persistent = (req == ejectPolicyPersistent);
+                // Writing "" to an unconfigured slot is an explicit opt-out.
+                if (machine.config.persistent != persistent)
+                {
+                    // Keep the policy unchanged if removal fails.
+                    if (!persistent && !persistence::clearState(machine.name))
+                    {
+                        throw sdbusplus::exception::SdBusError(
+                            EIO, "Failed to remove saved mount");
+                    }
+                    if (!persistence::saveEjectPolicy(machine.name, req))
+                    {
+                        throw sdbusplus::exception::SdBusError(
+                            EIO, "Failed to save EjectPolicy");
+                    }
+                    machine.persistent = persistent;
+                    machine.config.persistent = persistent;
+                }
+                property = req;
+                return 1;
+            },
+                [&machine = state.machine](const std::string& property) {
+                return machine.persistent ? std::string(ejectPolicyPersistent)
+                                          : std::string();
+            });
             iface->register_property(
                 "WriteProtected", bool(true),
                 [](const bool& req, bool& property) { return 0; },
@@ -693,29 +759,35 @@ struct MountPointStateMachine :
     {
         UnmountEvent() : BasicEvent(__FUNCTION__)
         {}
+
+        static void clearSavedMount(const MountPointStateMachine& machine)
+        {
+            if (!persistence::clearState(machine.name))
+            {
+                throw sdbusplus::exception::SdBusError(
+                    EIO, "Failed to remove saved mount");
+            }
+        }
+
         State operator()(const ActivatingState& state)
         {
-            // Persistence hook #3: explicit D-Bus Unmount (EjectMedia) clears
-            // saved state. SubprocessStoppedEvent intentionally does NOT call
-            // clearState(), so a crash leaves the descriptor for startup replay.
-            // clearState on a never-persisted slot is a cheap no-op.
-            persistence::clearState(state.machine.name);
+            clearSavedMount(state.machine);
             return ReadyState(state);
         }
         State operator()(const WaitingForGadgetState& state)
         {
-            persistence::clearState(state.machine.name);
+            clearSavedMount(state.machine);
             state.machine.stopProcess(state.process);
             return WaitingForProcessEndState(state);
         }
         State operator()(const ActiveState& state)
         {
+            // emitUnmountEvent clears the descriptor only after we detach.
             if (!state.machine.removeUsbGadget(state))
             {
-                return ReadyState(state, std::errc::device_or_resource_busy,
-                                  "Unable to unmount gadget");
+                throw sdbusplus::exception::SdBusError(
+                    EBUSY, "Unable to unmount gadget");
             }
-            persistence::clearState(state.machine.name);
             state.machine.stopProcess(state.process);
             // send an event
             auto dbusObjectPath = state.machine.getObjectPath() + state.machine.name;
@@ -725,14 +797,17 @@ struct MountPointStateMachine :
         }
         State operator()(const WaitingForProcessEndState& state)
         {
-	    // If already waiting for process end, unmount is a no-op
-            // This is a valid operation that should succeed
+            // A retry after detach may still need to remove the descriptor.
+            clearSavedMount(state.machine);
             return state;
         }
         State operator()(const ReadyState& state)
         {
-	    // If already in ReadyState, there's nothing to unmount
-            // This is a valid operation that should succeed
+            // Startup replay can be waiting between attempts in ReadyState.
+            if (state.machine.persistent)
+            {
+                clearSavedMount(state.machine);
+            }
             return state;
         }
     };
@@ -1540,6 +1615,7 @@ struct MountPointStateMachine :
         name{name}, config{config}, state{InitialState(*this)}, exitCode{-1}, authFailure{false}, certFailure{false}, bus(bus)
     {
         devMonitor.addDevice(config.nbdDevice);
+        persistent = config.persistent.value_or(false);
     }
 
     MountPointStateMachine& operator=(MountPointStateMachine&& machine)
@@ -1580,7 +1656,15 @@ struct MountPointStateMachine :
 
     void emitUnmountEvent()
     {
+        startupReplayCancelled = true;
+        const bool wasActive = std::holds_alternative<ActiveState>(state);
         emitEvent(UnmountEvent());
+        // EBUSY leaves the active mount and descriptor intact. Commit the
+        // transition before reporting EIO so a retry cannot detach twice.
+        if (wasActive)
+        {
+            UnmountEvent::clearSavedMount(*this);
+        }
     }
 
     void emitActivationStartedEvent()
@@ -1674,6 +1758,14 @@ struct MountPointStateMachine :
     // unchanged.  Callers opt into verification by setting the D-Bus
     // VerifyCertificate property to true before mounting.
     bool verifyCertificate{false};
+    // Slot EjectPolicy == "Persistent": eligible file:// and https:// mounts
+    // on this slot are kept across BMC reboot. The saved override takes
+    // precedence over the image default. Eject does not change it.
+    bool persistent{false};
+    // Applies only to the one startup replay, never to manual mounts.
+    bool startupReplayCancelled{false};
+    static constexpr std::string_view ejectPolicyPersistent =
+        persistence::ejectPolicyPersistent;
     const std::string proxyObjectPath = "/xyz/openbmc_project/VirtualMedia/Proxy/";
     const std::string legacyObjectPath = "/xyz/openbmc_project/VirtualMedia/Legacy/";
     std::shared_ptr<sdbusplus::asio::connection>& bus;

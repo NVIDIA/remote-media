@@ -2,6 +2,7 @@
 
 #include <boost/process/v1/async_pipe.hpp>
 #include <boost/type_traits/has_dereference.hpp>
+#include <sdbusplus/message/native_types.hpp>
 #include <algorithm>
 #include <array>
 #include <cctype>

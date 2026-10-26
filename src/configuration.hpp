@@ -2,6 +2,7 @@
 
 #include "logger.hpp"
 #include "nbd_timeout.hpp"
+#include "persistence.hpp"
 #include "system.hpp"
 
 #include <algorithm>
@@ -37,6 +38,9 @@ class Configuration
         std::optional<int> blocksize;
         Mode mode;
         std::vector<std::string> allowedLocalMountPoints;
+        // Only a missing override and default permit legacy migration.
+        // An explicit "" or unsupported value disables replay.
+        std::optional<bool> persistent;
 
         static constexpr int defaultNbdClientTimeoutSec =
             ::defaultNbdClientTimeoutSec;
@@ -264,6 +268,8 @@ class Configuration
                         }
                     }
 
+                    mp.persistent = persistence::loadEjectPolicy(
+                        mountpoint.key(), mountpoint.value());
                     mountPoints[mountpoint.key()] = std::move(mp);
                 }
             }

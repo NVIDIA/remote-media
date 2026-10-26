@@ -88,6 +88,30 @@ TEST(UrlPredicates, HasEmbeddedUrlCredentials)
     EXPECT_FALSE(utils::hasEmbeddedUrlCredentials(""));
 }
 
+TEST(UrlPredicates, ShouldPersist)
+{
+    for (const char* url : {"file:///var/lib/img.iso", "https://host/img.iso"})
+    {
+        EXPECT_TRUE(persistence::shouldPersist(true, false, url)) << url;
+        EXPECT_FALSE(persistence::shouldPersist(false, false, url)) << url;
+        // D-Bus credentials are never written to disk.
+        EXPECT_FALSE(persistence::shouldPersist(true, true, url)) << url;
+    }
+
+    // Even a guest SMB mount must not be replayed at startup.
+    EXPECT_FALSE(
+        persistence::shouldPersist(true, false, "smb://host/share/img.iso"));
+    EXPECT_FALSE(
+        persistence::shouldPersist(true, true, "smb://host/share/img.iso"));
+
+    // Opting in does not override the secret-bearing URL rules.
+    EXPECT_FALSE(
+        persistence::shouldPersist(true, false, "https://u:p@host/img.iso"));
+    EXPECT_FALSE(
+        persistence::shouldPersist(true, false, "https://host/img.iso?t=x"));
+    EXPECT_FALSE(persistence::shouldPersist(true, false, "nbd://host/img"));
+}
+
 TEST(UrlPredicates, HasUrlQueryOrFragment)
 {
     EXPECT_TRUE(utils::hasUrlQueryOrFragment("https://host/i.iso?token=x"));
@@ -99,11 +123,12 @@ TEST(UrlPredicates, HasUrlQueryOrFragment)
 
 TEST(UrlPredicates, IsPersistableUrl)
 {
-    // Only local files are eligible.
     EXPECT_TRUE(persistence::isPersistableUrl("file:///var/lib/img.iso"));
 
-    // Remote mounts are not persisted, even without credentials.
-    EXPECT_FALSE(persistence::isPersistableUrl("https://host/img.iso"));
+    // HTTPS URLs that cannot carry a secret are eligible; the EjectPolicy
+    // opt-in and the D-Bus credentials check live in the FSM.
+    EXPECT_TRUE(persistence::isPersistableUrl("https://host/img.iso"));
+    EXPECT_TRUE(persistence::isPersistableUrl("https://host:8443/img.iso"));
     EXPECT_FALSE(persistence::isPersistableUrl("smb://host/share/img.iso"));
 
     // Embedded credentials -> not persistable.
@@ -221,6 +246,8 @@ TEST_F(PersistenceFsTest, WriteStateEmitsExpectedJson)
     EXPECT_EQ(j.at("Slot").get<std::string>(), "USB1");
     EXPECT_EQ(j.at("ImageURL").get<std::string>(), "file:///var/lib/i.iso");
     EXPECT_EQ(j.at("RW").get<bool>(), true);
+    EXPECT_EQ(j.at("VerifyCertificate").get<bool>(), false);
+    EXPECT_FALSE(j.contains("EjectPolicy"));
     // The temp sidecar must not survive a successful rename.
     EXPECT_FALSE(fs::exists(persistence::stateFile("USB1").string() + ".tmp"));
 }
@@ -262,30 +289,85 @@ TEST_F(PersistenceFsTest, LoadDropsEmptyImageUrl)
 
 TEST_F(PersistenceFsTest, LoadDropsNonPersistableScheme)
 {
-    writeRaw("IMAGE",
-             nlohmann::json{{"SchemaVersion", persistence::stateSchemaVersion},
-                            {"Slot", "IMAGE"},
-                            {"ImageURL", "ftp://host/img.iso"},
-                            {"RW", false}}
-                 .dump());
-    EXPECT_FALSE(persistence::loadState("IMAGE").has_value());
-    EXPECT_FALSE(fs::exists(persistence::stateFile("IMAGE")));
-}
-
-TEST_F(PersistenceFsTest, LoadDropsRemoteUrlFromOlderBuild)
-{
-    for (const char* url : {"https://host/img.iso", "smb://host/share/img.iso"})
+    for (const char* url : {"ftp://host/img.iso", "smb://host/share/img.iso"})
     {
         writeRaw("IMAGE",
-                 nlohmann::json{
-                     {"SchemaVersion", persistence::stateSchemaVersion},
-                     {"Slot", "IMAGE"},
-                     {"ImageURL", url},
-                     {"RW", false}}
+                 nlohmann::json{{"SchemaVersion", persistence::stateSchemaVersion},
+                                {"Slot", "IMAGE"},
+                                {"ImageURL", url},
+                                {"RW", false}}
                      .dump());
         EXPECT_FALSE(persistence::loadState("IMAGE").has_value()) << url;
         EXPECT_FALSE(fs::exists(persistence::stateFile("IMAGE"))) << url;
     }
+}
+
+TEST_F(PersistenceFsTest, WriteThenLoadRoundTripHttps)
+{
+    ASSERT_TRUE(persistence::writeState("USB0", "https://host/img.iso",
+                                        /*rw=*/false,
+                                        /*verifyCertificate=*/true));
+    auto https = persistence::loadState("USB0");
+    ASSERT_TRUE(https.has_value());
+    EXPECT_EQ(https->imageUrl, "https://host/img.iso");
+    EXPECT_FALSE(https->rw);
+    EXPECT_TRUE(https->verifyCertificate);
+}
+
+TEST_F(PersistenceFsTest, GuestSmbCannotBeSaved)
+{
+    EXPECT_FALSE(persistence::writeState("IMAGE", "smb://host/share/img.iso",
+                                         true));
+    EXPECT_FALSE(fs::exists(persistence::stateFile("IMAGE")));
+}
+
+TEST_F(PersistenceFsTest, LoadDefaultsVerifyCertificateWhenMissing)
+{
+    writeRaw("IMAGE",
+             nlohmann::json{{"SchemaVersion", persistence::stateSchemaVersion},
+                            {"Slot", "IMAGE"},
+                            {"ImageURL", "file:///var/x.iso"},
+                            {"RW", false}}
+                 .dump());
+    auto loaded = persistence::loadState("IMAGE");
+    ASSERT_TRUE(loaded.has_value());
+    EXPECT_FALSE(loaded->verifyCertificate);
+}
+
+TEST_F(PersistenceFsTest, LoadIgnoresDescriptorEjectPolicy)
+{
+    // EjectPolicy belongs to the config; a stray key in a descriptor is
+    // ignored rather than causing a drop.
+    for (const nlohmann::json& policy :
+         {nlohmann::json(""), nlohmann::json("Persistent"),
+          nlohmann::json("OnPowerOff"), nlohmann::json(1)})
+    {
+        nlohmann::json j{{"SchemaVersion", persistence::stateSchemaVersion},
+                         {"Slot", "IMAGE"},
+                         {"ImageURL", "file:///var/x.iso"},
+                         {"RW", false},
+                         {"EjectPolicy", policy}};
+        writeRaw("IMAGE", j.dump());
+        EXPECT_TRUE(persistence::loadState("IMAGE").has_value()) << j.dump();
+        EXPECT_TRUE(fs::exists(persistence::stateFile("IMAGE")));
+    }
+}
+
+TEST_F(PersistenceFsTest, LoadKeepsFileDescriptorFromOlderBuild)
+{
+    // Older builds saved file:// mounts without VerifyCertificate.
+    writeRaw("IMAGE",
+             nlohmann::json{{"SchemaVersion", persistence::stateSchemaVersion},
+                            {"Slot", "IMAGE"},
+                            {"ImageURL", "file:///var/x.iso"},
+                            {"RW", true}}
+                 .dump());
+    auto loaded = persistence::loadState("IMAGE");
+    ASSERT_TRUE(loaded.has_value());
+    EXPECT_EQ(loaded->imageUrl, "file:///var/x.iso");
+    EXPECT_TRUE(loaded->rw);
+    EXPECT_FALSE(loaded->verifyCertificate);
+    EXPECT_TRUE(fs::exists(persistence::stateFile("IMAGE")));
 }
 
 TEST_F(PersistenceFsTest, LoadDropsEmbeddedCredentialUrl)
@@ -396,4 +478,73 @@ TEST_F(PersistenceFsTest, WriteOverwritesExistingSlot)
     ASSERT_TRUE(loaded.has_value());
     EXPECT_EQ(loaded->imageUrl, "file:///var/new.iso");
     EXPECT_TRUE(loaded->rw);
+}
+
+TEST_F(PersistenceFsTest, MissingOverrideUsesShippedPolicy)
+{
+    nlohmann::json slot = {{"Mode", 1}};
+    EXPECT_FALSE(persistence::loadEjectPolicy("IMAGE", slot).has_value());
+    slot["EjectPolicy"] = "Persistent";
+    EXPECT_EQ(persistence::loadEjectPolicy("IMAGE", slot), true);
+    slot["EjectPolicy"] = "";
+    EXPECT_EQ(persistence::loadEjectPolicy("IMAGE", slot), false);
+    slot["EjectPolicy"] = nullptr;
+    EXPECT_EQ(persistence::loadEjectPolicy("IMAGE", slot), false);
+    EXPECT_FALSE(fs::exists(tmpDir));
+}
+
+TEST_F(PersistenceFsTest, OverridesArePerSlotAndSurviveDefaultChanges)
+{
+    ASSERT_TRUE(persistence::saveEjectPolicy("IMAGE", "Persistent"));
+    ASSERT_TRUE(persistence::saveEjectPolicy("CONFIG", ""));
+    nlohmann::json slot = {{"NBDDevice", "nbd2"}, {"EjectPolicy", ""}};
+    EXPECT_EQ(persistence::loadEjectPolicy("IMAGE", slot), true);
+    EXPECT_EQ(persistence::loadEjectPolicy("CONFIG", slot), false);
+    slot["NBDDevice"] = "nbd3";
+    slot["EjectPolicy"] = "Persistent";
+    EXPECT_EQ(persistence::loadEjectPolicy("CONFIG", slot), false);
+    EXPECT_EQ(persistence::loadEjectPolicy("USB1", slot), true);
+    EXPECT_EQ(slot.at("NBDDevice"), "nbd3");
+    EXPECT_EQ(slot.at("EjectPolicy"), "Persistent");
+    ASSERT_TRUE(persistence::saveEjectPolicy("IMAGE", ""));
+    EXPECT_EQ(persistence::loadEjectPolicy("IMAGE", {}), false);
+    EXPECT_FALSE(fs::exists(tmpDir / "IMAGE.policy.tmp"));
+}
+
+TEST_F(PersistenceFsTest, OverrideIsNotEnumeratedOrClearedWithMount)
+{
+    ASSERT_TRUE(persistence::saveEjectPolicy("IMAGE", "Persistent"));
+    EXPECT_TRUE(persistence::enumerateSavedSlots().empty());
+    ASSERT_TRUE(persistence::writeState("IMAGE", "file:///test.iso", false));
+    EXPECT_EQ(persistence::enumerateSavedSlots().size(), 1U);
+    ASSERT_TRUE(persistence::clearState("IMAGE"));
+    EXPECT_TRUE(persistence::enumerateSavedSlots().empty());
+    EXPECT_EQ(persistence::loadEjectPolicy("IMAGE", {}), true);
+}
+
+TEST_F(PersistenceFsTest, InvalidOverrideCannotEnableReplayOrMigration)
+{
+    ASSERT_TRUE(persistence::ensureStateDir());
+    const auto file = persistence::ejectPolicyFile("IMAGE");
+    const nlohmann::json enabled = {{"EjectPolicy", "Persistent"}};
+    for (const char* content : {"", "{", "null", "true", "\"Timed\""})
+    {
+        std::ofstream(file) << content;
+        EXPECT_EQ(persistence::loadEjectPolicy("IMAGE", enabled), false);
+        EXPECT_EQ(persistence::loadEjectPolicy("IMAGE", {}), false);
+        EXPECT_TRUE(fs::exists(file));
+    }
+    ASSERT_TRUE(fs::remove(file));
+    ASSERT_TRUE(fs::create_directory(file));
+    EXPECT_EQ(persistence::loadEjectPolicy("IMAGE", enabled), false);
+}
+
+TEST_F(PersistenceFsTest, FailedOverrideWritePreservesPreviousPolicy)
+{
+    ASSERT_TRUE(persistence::saveEjectPolicy("IMAGE", ""));
+    EXPECT_FALSE(persistence::saveEjectPolicy("IMAGE", "Timed"));
+    EXPECT_FALSE(persistence::saveEjectPolicy("../IMAGE", "Persistent"));
+    ASSERT_TRUE(fs::create_directory(tmpDir / "IMAGE.policy.tmp"));
+    EXPECT_FALSE(persistence::saveEjectPolicy("IMAGE", "Persistent"));
+    EXPECT_EQ(persistence::loadEjectPolicy("IMAGE", {}), false);
 }

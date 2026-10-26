@@ -62,9 +62,10 @@ class App
         // Persistence hook #1: post-registration startup replay.
         //
         // All slots are now in ReadyState with their D-Bus interfaces
-        // published. Walk the durable state directory and, for each saved
-        // mount that maps to a slot we just registered, drive a synthetic
-        // Mount through the FSM. The replay is posted onto the io_context
+        // published, each with its effective EjectPolicy.
+        // Walk the durable state directory and, for each saved mount on a
+        // slot whose EjectPolicy is "Persistent", drive a synthetic Mount
+        // through the FSM. The replay is posted onto the io_context
         // (rather than invoked inline) so the subprocess spawn that
         // ActivationStartedEvent triggers happens on the running event
         // loop in main() — App's constructor stays non-blocking.
@@ -79,14 +80,13 @@ class App
     // Only genuinely stale entries are cleared here:
     //   * Slot no longer exists in virtual-media.json (config shrunk
     //     between reboots).
-    //   * Slot lost its AllowedLocalMountPoints opt-in (operator removed
-    //     the durable-platform-image-slot designation). This is the single
-    //     eligibility signal; without it we stop replaying and erase the
-    //     stale durable file.
+    //   * A file:// descriptor on a slot that lost its AllowedLocalMountPoints
+    //     allow-list. Without it the local mount is rejected anyway, so we
+    //     erase the stale durable file. Remote descriptors skip this.
     //   * Slot is not in legacy mode.
     //   * driveReplayMount(): the image is outside AllowedLocalMountPoints.
     //
-    // Everything else is handed to driveReplayMount(), which is NON-destructive:
+    // Eligible mounts are handed to driveReplayMount(), which is NON-destructive:
     // a missing file:// backing image (its filesystem may be mounted by a later
     // unit) or a remote source that is briefly unreachable at startup is retried
     // with backoff, and if it never succeeds the descriptor is RETAINED for a
@@ -115,14 +115,21 @@ class App
 
             auto& machine = *it->second;
 
-            // AllowedLocalMountPoints is the per-slot
-            // opt-in. If a previous boot persisted state for this slot
-            // but the operator has since stripped its allow-list (or
-            // virtual-media.json no longer marks the slot as a durable
-            // platform image slot), we must NOT replay — the FSM would
-            // reject the mount at isLocalMountPointAllowed() anyway and
-            // we'd just sit on a stale state file forever.
-            if (machine.config.allowedLocalMountPoints.empty())
+            // A saved mount must not override an explicit opt-out. Leave
+            // both the policy and the descriptor untouched.
+            if (machine.config.persistent.has_value() && !machine.persistent)
+            {
+                continue;
+            }
+
+            // AllowedLocalMountPoints is what makes file:// legal on a slot.
+            // If a previous boot persisted a local image for this slot but
+            // the operator has since stripped its allow-list, we must NOT
+            // replay — the FSM would reject the mount at
+            // isLocalMountPointAllowed() anyway and we'd just sit on a stale
+            // state file forever.
+            if (utils::isFileUrl(sm.imageUrl) &&
+                machine.config.allowedLocalMountPoints.empty())
             {
                 LogMsg(Logger::Error,
                        "[persistence] slot '", sm.slot,
@@ -143,6 +150,23 @@ class App
                 continue;
             }
 
+            // Migrate only if neither the override nor the image sets a policy.
+            if (!machine.config.persistent.has_value())
+            {
+                if (!persistence::saveEjectPolicy(
+                        sm.slot, persistence::ejectPolicyPersistent))
+                {
+                    LogMsg(Logger::Error, "[persistence] slot '", sm.slot,
+                           "' EjectPolicy could not be set to Persistent; "
+                           "keeping its state for the next start");
+                    continue;
+                }
+                machine.persistent = true;
+                machine.config.persistent = true;
+                LogMsg(Logger::Info, "[persistence] slot '", sm.slot,
+                       "' has a saved mount; EjectPolicy set to Persistent");
+            }
+
             // NOTE: we intentionally do NOT stat the local file here and clear
             // state if it is missing. The backing filesystem for a file://
             // image can be mounted *after* virtual-media starts (e.g. the BF
@@ -158,7 +182,8 @@ class App
             // Drive the saved mount through the normal Activating -> Active
             // path on a coroutine so we can poll the FSM for the outcome and
             // retry transient failures (e.g. a not-yet-mounted local
-            // filesystem).
+            // filesystem, or a network that is not up yet for a remote
+            // source).
             // Capture sm by value: 'saved' is destroyed when this function
             // returns but the coroutine runs later on the event loop.
             boost::asio::spawn(
@@ -168,17 +193,24 @@ class App
         }
     }
 
-    // Retry policy for the startup replay. Only file:// mounts are persisted,
-    // and such an image can live on a filesystem that is mounted after
-    // virtual-media starts (e.g. the BF ARM OS host-settings partition). That
-    // is a transient boot-time race, so we retry with a fixed backoff before
-    // giving up -- and even then we never delete the descriptor.
+    // Retry policy for the startup replay. A file:// image can live on a
+    // filesystem that is mounted after virtual-media starts (e.g. the BF ARM
+    // OS host-settings partition), and a remote https:// source needs
+    // DHCP, DNS and the server to be reachable. Both are transient boot-time
+    // races, so we retry with a fixed backoff before giving up -- and even
+    // then we never delete the descriptor. Remote sources get more attempts
+    // because network bring-up is typically slower than a local mount; the
+    // extra attempts cover failures that return to Ready quickly (no route,
+    // DNS, refused connection), while a slow connect is covered by the
+    // settle budget below.
     static constexpr int kReplayMaxAttempts = 5;
+    static constexpr int kReplayRemoteMaxAttempts = 12;
     static constexpr std::chrono::seconds kReplayRetryDelay{5};
-    // Per-attempt settle budget mirrors the D-Bus Mount handler: poll the FSM
-    // 120 times every 100ms (~12s) for it to reach Active or fall back to
-    // Ready.
-    static constexpr int kReplaySettlePolls = 120;
+    // Poll for Active or Ready for ~60s per attempt. This budget is
+    // independent of nbd-client's per-request I/O timeout. If the slot is
+    // still activating after backoff, replay stops without starting a
+    // second mount.
+    static constexpr int kReplaySettlePolls = 600;
     static constexpr std::chrono::milliseconds kReplayPollInterval{100};
 
     // Seed the FSM target, fire a synthetic MountEvent, and wait for the
@@ -191,11 +223,18 @@ class App
                           persistence::SavedMount sm,
                           boost::asio::yield_context yield)
     {
-        const int maxAttempts = kReplayMaxAttempts;
+        const bool isLocal = utils::isFileUrl(sm.imageUrl);
+        const int maxAttempts =
+            isLocal ? kReplayMaxAttempts : kReplayRemoteMaxAttempts;
         boost::asio::steady_timer timer(ioc);
 
         for (int attempt = 1; attempt <= maxAttempts; ++attempt)
         {
+            if (machine.startupReplayCancelled)
+            {
+                return;
+            }
+
             // A MountEvent is only valid from ReadyState. On the first attempt
             // the freshly-registered slot is in ReadyState; on retries a prior
             // failed attempt should have returned there too. If it is stuck
@@ -209,11 +248,35 @@ class App
                 return;
             }
 
+            // A client may have set EjectPolicy to "" during backoff; the
+            // setter has already cleared the saved mount.
+            if (!machine.persistent)
+            {
+                LogMsg(Logger::Info, "[persistence] slot '", sm.slot,
+                       "' EjectPolicy is no longer Persistent; stopping "
+                       "replay");
+                return;
+            }
+
+            // Unmount removes the descriptor but keeps the slot Persistent.
+            // Do not recreate an ejected mount from our startup snapshot.
+            std::error_code stateError;
+            if (!std::filesystem::exists(persistence::stateFile(sm.slot),
+                                         stateError))
+            {
+                if (stateError)
+                {
+                    LogMsg(Logger::Error, "[persistence] cannot check slot '",
+                           sm.slot, "' descriptor: ", stateError.message());
+                }
+                return;
+            }
+
             // For a local file, wait for the backing filesystem instead of
             // spawning nbdkit on a missing path: the image may live on a
             // partition mounted after us. If it is not there yet, back off and
             // retry rather than failing (and never clear the descriptor).
-            if (utils::isFileUrl(sm.imageUrl))
+            if (isLocal)
             {
                 // Same parser as the mount path, so exists() checks the
                 // path that open() will later use.
@@ -240,6 +303,11 @@ class App
             // failure resets machine.target in ReadyState::onEnter.
             machine.target = MountPointStateMachine::Target{
                 sm.imageUrl, sm.rw, std::nullopt, nullptr};
+            // Restore the TLS setting the original Mount ran with, so HTTPS
+            // does not come back unverified. It is D-Bus-writable in
+            // ReadyState, so set it every attempt, with no yield before the
+            // emit. EjectPolicy is a slot setting, not part of the descriptor.
+            machine.verifyCertificate = sm.verifyCertificate;
 
             try
             {
@@ -264,6 +332,10 @@ class App
             bool backToReady = false;
             for (int poll = 0; poll < kReplaySettlePolls; ++poll)
             {
+                if (machine.startupReplayCancelled)
+                {
+                    return;
+                }
                 if (std::get_if<MountPointStateMachine::ActiveState>(
                         &machine.state))
                 {
